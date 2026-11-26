@@ -8,6 +8,7 @@ import { waitForReady, sleep } from "./wait.js";
 import { captureSession } from "./capture.js";
 import { execa } from "./exec.js";
 import { resolvePorts, describeShifts, formatPortMap } from "./ports.js";
+import { dockerImagePresent } from "./images.js";
 
 // ---------------------------------------------------------------------------
 // Browser runtime (Selenium Standalone Chrome + XFCE desktop).
@@ -43,6 +44,20 @@ export function browserBuildDir(extra = {}) {
 }
 
 /**
+ * Stable tag for the vendored browser build context, so repeated runs reuse one
+ * image instead of producing a new `browser-<runId>` image every time.
+ */
+export function browserImageTag(extra = {}) {
+  try {
+    const dockerfile = fs.readFileSync(path.join(browserBuildDir(extra), "Dockerfile"));
+    const hash = crypto.createHash("sha256").update(dockerfile).digest("hex").slice(0, 8);
+    return `ebk-browser:${hash}`;
+  } catch {
+    return "ebk-browser:latest";
+  }
+}
+
+/**
  * Build the docker-compose service for a disposable browser container.
  *
  * @param {object} opts
@@ -56,8 +71,10 @@ export function buildBrowserService(opts = {}) {
   const vncPort = ports.vnc || 5900;
   const noVncPort = ports.noVnc || 7900;
   const image = extra.browserImage;
+  const tag = image || browserImageTag(extra);
 
   const svc = {
+    image: tag,
     container_name: `browser-${runId}`,
     environment: {
       ...DEFAULT_ENV,
@@ -69,12 +86,9 @@ export function buildBrowserService(opts = {}) {
     ports: [`${seleniumPort}:4444`, `${vncPort}:5900`, `${noVncPort}:7900`],
   };
 
-  // Either pull/build a named image, or build from a local context dir.
-  if (image) {
-    svc.image = image;
-  } else {
-    svc.build = { context: browserBuildDir(extra) };
-  }
+  // Either reuse a named image, or build the vendored context once under a
+  // deterministic tag (`ebk-browser:<dockerfile hash>`).
+  if (!image) svc.build = { context: browserBuildDir(extra) };
 
   return svc;
 }
@@ -197,8 +211,13 @@ export async function startBrowser(opts = {}) {
   log.info(`[browser] runId=${runId}`);
   log.info(`[browser] compose=${composeFile}`);
 
-  const upArgs = ["compose", "-f", composeFile, "up", "-d"];
-  if (!extra.browserImage) upArgs.push("--build");
+  const imageTag = extra.browserImage || browserImageTag(extra);
+  const imageLocal = await dockerImagePresent(imageTag);
+  const upArgs = ["compose", "-f", composeFile, "up", "-d", "--pull", imageLocal ? "never" : "missing"];
+  if (!extra.browserImage && !imageLocal) upArgs.push("--build");
+  log.info(
+    `[browser] image ${imageTag}: ${imageLocal ? "reusing local" : extra.browserImage ? "missing" : "building once"}`,
+  );
   const up = await execa("docker", upArgs, { cwd: paths.runDir });
   process.stdout.write(up.stdout || "");
   process.stderr.write(up.stderr || "");
@@ -228,7 +247,7 @@ export async function startBrowser(opts = {}) {
     vncPort,
     noVncPort,
     vncPassword: extra.vncPassword || "secret",
-    image: extra.browserImage || null,
+    image: imageTag,
     buildDir: browserBuildDir(extra),
   };
   writeBrowserState(state);

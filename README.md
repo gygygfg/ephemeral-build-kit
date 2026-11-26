@@ -6,7 +6,7 @@ recording, collect logs, then tear everything down — like a GitHub Actions
 runner that disappears after the job.
 
 - **Windows** images: [`dockurr/windows`](https://github.com/dockur/windows)
-- **Linux** images: [`qemus/qemu`](https://github.com/qemus/qemu)
+- **Linux** images: [`qemux/qemu`](https://github.com/qemux/qemu)
 - Screen capture: Playwright driving the built-in noVNC web viewer on port `8006`
 
 ## Requirements
@@ -43,12 +43,65 @@ node src/index.js run --os ubuntu --run-id build \
   --screenshot-every 30 --web-port 8066 --keep
 ```
 
+## Image reuse (default: reuse before downloading)
+
+Runs are disposable, but the install media and a prepared disk do not have to
+be. `ebk` automatically reuses local images before touching the network:
+
+1. **Golden disk** — a prepared storage dir (`data.img` + `windows.boot`, or a
+   Linux `<selector>/data.img`). It is cloned with `cp --reflink=auto
+   --sparse=always`, so the guest boots the already-installed OS.
+2. **Install ISO** — mounted at `/custom.iso` (Windows) or `/boot.iso` (Linux),
+   so dockur/qemu never re-downloads it.
+3. **Container image** — if `docker image inspect <image>` succeeds, compose
+   starts with `--pull never`; only a missing image is pulled.
+
+Search order: explicit `--golden/--iso/--image` → `~/.cache/ebk/images/<key>`
+→ `$EBK_IMAGE_DIRS` → `--search <dir>` → `<workdir>/storage` →
+`<repo>/storage`.
+
+```bash
+# 1) discover reusable images (golden first)
+node src/index.js images list --search /srv/ebk --search ./storage
+
+# 2) see what a run would reuse (no VM started)
+node src/index.js images plan --os win10
+node src/index.js images plan --os win10 --disk 128G --image storage/win10-golden
+
+# 3) run with an explicit image, or let the defaults auto-pick one
+node src/index.js run --os win10 --image storage/win10-golden --test-dir ./tests
+node src/index.js run --os win10 --iso /srv/ebk/dshnt-m0/storage/custom.iso --test-dir ./tests
+
+# 4) first full install: save the disk once for instant future starts
+node src/index.js run --os win10 --fresh --save-image --test-dir ./tests
+```
+
+Image-reuse options (on `generate`, `run` and `images plan`):
+
+| Option | Meaning |
+|---|---|
+| `--image <path>` | Golden storage dir or ISO file/dir. |
+| `--golden <dir>` | Reuse a prepared storage dir (`data.img` + `windows.boot`). |
+| `--iso <file>` | Reuse an install ISO instead of downloading it. |
+| `--search <dir>` | Extra dir to scan for images (repeatable). |
+| `--fresh` | Ignore all cached/reusable images. |
+| `--save-image` | After the run, save the disk as a reusable golden image. |
+| `--cache-dir <dir>` | Image cache dir (default `~/.cache/ebk/images`). |
+| `--refresh-images` | Force pulling the container image. |
+
+Environment: `EBK_IMAGE_CACHE` (cache dir), `EBK_IMAGE_DIRS` (extra scan dirs,
+`:`/`,` separated). Explicit `--version-url`/`--boot-url` or Windows
+`--language`/`--username`/`--password` disables automatic reuse so the
+requested install options are honoured.
+
 ## Commands
 
 | Command | Description |
 |---|---|
 | `list` | Print the table of supported OS ids and images. |
 | `probe` | Verify Docker daemon, `/dev/kvm` and `/dev/net/tun`. |
+| `images list` | Scan dirs for golden disks and install ISOs. |
+| `images plan` | Show which image a run would reuse (no VM started). |
 | `generate` | Generate `compose/<os>-<runId>/docker-compose.yml` only. |
 | `run` | Generate → up → wait → test → capture → collect → cleanup. |
 | `browser up` | Start a disposable Selenium Chrome container and stay running. |
@@ -62,7 +115,9 @@ Spin up **one** Selenium Standalone Chrome container (Chrome + WebDriver + XFCE
 desktop + VNC + noVNC) instead of a full VM, for when the AI / task only needs
 browser operations (web tests, scraping, UI acceptance). The build context ships
 inside this repo (`./browser/Dockerfile`), so it does **not** depend on any
-external project.
+external project. It is built once under a stable tag
+(`ebk-browser:<dockerfile-hash>`) and reused on later runs; a local container
+image is never pulled again (`--pull never`).
 
 ```bash
 # Start a browser container and keep it running
@@ -119,6 +174,14 @@ written under `artifacts/browser-<runId>/`.
 --language <lang>       Windows display language
 --version-url <url>     Custom Windows ISO/version
 --boot-url <url>        Custom Linux image
+--image <path>          Reuse a golden storage dir or ISO
+--golden <dir>          Reuse a prepared storage dir (data.img + windows.boot)
+--iso <file>            Reuse an install ISO (no download)
+--search <dir>          Extra dir to scan for reusable images (repeatable)
+--fresh                 Ignore cached/reusable images
+--save-image            Save the disk as a golden image after the run
+--cache-dir <dir>       Image cache dir (default ~/.cache/ebk/images)
+--refresh-images        Force pulling the container image
 --debug                 Enable DEBUG/TRACE in the guest
 ```
 

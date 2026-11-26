@@ -6,7 +6,7 @@ recording, collect logs, then tear everything down — like a GitHub Actions
 runner that disappears after the job.
 
 - **Windows** images: [`dockurr/windows`](https://github.com/dockur/windows)
-- **Linux** images: [`qemus/qemu`](https://github.com/qemus/qemu)
+- **Linux** images: [`qemux/qemu`](https://github.com/qemux/qemu)
 - Screen capture: Playwright driving the built-in noVNC web viewer on port `8006`
 
 ## Requirements
@@ -43,11 +43,37 @@ node src/index.js run --os ubuntu --run-id build \
   --screenshot-every 30 --web-port 8066 --keep
 ```
 
+## Image reuse (default: reuse before downloading)
+
+`ebk` checks for local images before any download:
+
+1. **Golden disk** — a prepared storage dir (`data.img` + `windows.boot`, or a
+   Linux `<selector>/data.img`), cloned sparse/reflink into the run, so the
+   guest boots the installed OS.
+2. **Install ISO** — mounted at `/custom.iso` (Windows) or `/boot.iso` (Linux).
+3. **Container image** — `--pull never` when present locally; only missing
+   images are pulled.
+
+```bash
+node src/index.js images list --search /srv/ebk --search ./storage
+node src/index.js images plan --os win10
+node src/index.js run --os win10 --image storage/win10-golden --test-dir ./tests
+node src/index.js run --os win10 --iso /srv/ebk/dshnt-m0/storage/custom.iso --test-dir ./tests
+node src/index.js run --os win10 --fresh --save-image --test-dir ./tests
+```
+
+Search order: `--golden/--iso/--image` → `~/.cache/ebk/images/<key>` →
+`$EBK_IMAGE_DIRS` → `--search` → `<workdir>/storage` → `<repo>/storage`.
+`--version-url`/`--boot-url` (or Windows `--language`/`--username`/`--password`)
+disables automatic reuse.
+
 ## Commands
 
 | Command | Description |
 |---|---|
 | `list` | Print the table of supported OS ids and images. |
+| `images list` | Scan dirs for golden disks / install ISOs. |
+| `images plan` | Show which image a run would reuse (no VM started). |
 | `probe` | Verify Docker daemon, `/dev/kvm` and `/dev/net/tun`. |
 | `generate` | Generate `compose/<os>-<runId>/docker-compose.yml` only. |
 | `run` | Generate → up → wait → test → capture → collect → cleanup. |
@@ -62,7 +88,8 @@ Spin up **one** Selenium Standalone Chrome container (Chrome + WebDriver + XFCE
 desktop + VNC + noVNC) instead of a full VM, for when the AI / task only needs
 browser operations (web tests, scraping, UI acceptance). The build context ships
 inside this repo (`./browser/Dockerfile`), so it does **not** depend on any
-external project.
+external project. It is built once under a stable tag
+(`ebk-browser:<dockerfile-hash>`) and reused afterwards.
 
 ```bash
 # Start a browser container and keep it running
@@ -119,6 +146,14 @@ written under `artifacts/browser-<runId>/`.
 --language <lang>       Windows display language
 --version-url <url>     Custom Windows ISO/version
 --boot-url <url>        Custom Linux image
+--image <path>          Reuse a golden storage dir or ISO
+--golden <dir>          Reuse a prepared storage dir (data.img + windows.boot)
+--iso <file>            Reuse an install ISO (no download)
+--search <dir>          Extra dir to scan for reusable images (repeatable)
+--fresh                 Ignore cached/reusable images
+--save-image            Save the disk as a golden image after the run
+--cache-dir <dir>       Image cache dir (default ~/.cache/ebk/images)
+--refresh-images        Force pulling the container image
 --debug                 Enable DEBUG/TRACE in the guest
 ```
 

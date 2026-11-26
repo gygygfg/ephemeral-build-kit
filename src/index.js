@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import path from "node:path";
 import { Command } from "commander";
 import { logger } from "./logger.js";
 import { findOs, listOs } from "./catalog.js";
@@ -9,8 +10,38 @@ import { run, makeRunId } from "./orchestrator.js";
 import { execa } from "./exec.js";
 import { startBrowser, stopBrowser, browserStatus, browserRun } from "./browser.js";
 import { resolvePorts, describeShifts, formatPortMap } from "./ports.js";
+import { scanImages, resolveImage, formatCandidate, cacheRoot } from "./images.js";
 
 const VERSION = "0.1.0";
+
+function collect(value, previous) {
+  return [...previous, value];
+}
+
+function addImageOptions(cmd) {
+  return cmd
+    .option("--image <path>", "Reuse a golden storage dir or an install ISO")
+    .option("--golden <dir>", "Reuse a prepared storage dir (data.img + windows.boot)")
+    .option("--iso <file>", "Reuse an install ISO instead of downloading it")
+    .option("--search <dir>", "Extra dir to scan for reusable images (repeatable)", collect, [])
+    .option("--fresh", "Ignore cached/reusable images and install from scratch")
+    .option("--save-image", "After a successful run, save the disk as a reusable golden image")
+    .option("--cache-dir <dir>", "Image cache dir (default ~/.cache/ebk/images)")
+    .option("--refresh-images", "Force pulling the container image");
+}
+
+function imageOptions(opts) {
+  return {
+    image: opts.image,
+    golden: opts.golden,
+    iso: opts.iso,
+    search: opts.search || [],
+    fresh: opts.fresh,
+    saveImage: opts.saveImage,
+    cacheDir: opts.cacheDir,
+    refreshImages: opts.refreshImages,
+  };
+}
 
 function addCommonOptions(cmd) {
   return cmd
@@ -49,6 +80,7 @@ function buildOptions(opts) {
     testDir: opts.testDir,
     packageDir: opts.packageDir,
     oemDir: opts.oemDir,
+    image: imageOptions(opts),
   };
 }
 
@@ -98,78 +130,107 @@ program
     process.exit(allOk ? 0 : 1);
   });
 
-addCommonOptions(
-  program
-    .command("generate")
-    .description("Generate a docker-compose.yml for an OS without running it.")
-    .option("--run-id <id>", "Optional run id used in names/paths")
-    .requiredOption("--os <id>", "Operating system id")
-    .action(async (opts) => {
-      const o = buildOptions(opts);
-      const runId = opts.runId || makeRunId();
+addImageOptions(
+  addCommonOptions(
+    program
+      .command("generate")
+      .description("Generate a docker-compose.yml for an OS without running it.")
+      .option("--run-id <id>", "Optional run id used in names/paths")
+      .requiredOption("--os <id>", "Operating system id")
+      .action(async (opts) => {
+        const o = buildOptions(opts);
+        const runId = opts.runId || makeRunId();
 
-      // Resolve host ports, shifting to the next free port when one is occupied.
-      const requestedPorts = {
-        web: o.ports.web || 8006,
-        vnc: o.ports.vnc || 5900,
-      };
-      if (o.os.type === "windows" && o.ports.rdp) requestedPorts.rdp = o.ports.rdp;
-      if (o.os.type !== "windows" && o.ports.ssh) requestedPorts.ssh = o.ports.ssh;
-      const resolvedPorts = await resolvePorts(requestedPorts, { host: o.ports.host });
-      o.ports = resolvedPorts;
-      const shifts = describeShifts(requestedPorts, resolvedPorts);
-      if (shifts.length) console.log(`Ports shifted (occupied): ${shifts.join(", ")}`);
-      console.log(`Ports: ${formatPortMap(resolvedPorts)}`);
+        // Resolve host ports, shifting to the next free port when one is occupied.
+        const requestedPorts = {
+          web: o.ports.web || 8006,
+          vnc: o.ports.vnc || 5900,
+        };
+        if (o.os.type === "windows" && o.ports.rdp) requestedPorts.rdp = o.ports.rdp;
+        if (o.os.type !== "windows" && o.ports.ssh) requestedPorts.ssh = o.ports.ssh;
+        const resolvedPorts = await resolvePorts(requestedPorts, { host: o.ports.host });
+        o.ports = resolvedPorts;
+        const shifts = describeShifts(requestedPorts, resolvedPorts);
+        if (shifts.length) console.log(`Ports shifted (occupied): ${shifts.join(", ")}`);
+        console.log(`Ports: ${formatPortMap(resolvedPorts)}`);
 
-      const runDirs = prepareRunDir({ osId: o.os.id, runId, root: projectRoot() });
-      const mountPaths = {
-        storage: runDirs.storageDir,
-        test: o.testDir,
-        package: o.packageDir,
-        oem: o.oemDir,
-      };
-      const yaml = buildCompose({ ...o, runId, paths: mountPaths });
-      const file = writeFileSync(runDirs.composeFile, yaml);
-      console.log(`Generated: ${file}`);
-      if (opts.debug) {
-        console.log("\n----- docker-compose.yml -----");
-        process.stdout.write(yaml);
-      }
-    }),
+        // Show (and apply) the image-reuse plan. Golden seeding only happens at
+        // run time, but an ISO can already be wired into the compose file.
+        const plan = resolveImage({
+          os: o.os,
+          resources: o.resources,
+          options: {
+            ...o.image,
+            customUrl: o.extra.versionUrl || o.extra.bootUrl,
+            customInstall: Boolean(o.extra.language || o.extra.username || o.extra.password),
+          },
+          workdir: projectRoot(),
+          projectRoot: projectRoot(),
+          log: logger,
+        });
+        if (plan.mode === "iso") {
+          o.extra.iso = plan.isoPath;
+          console.log(`[image] compose will mount ISO ${plan.isoPath} (no download)`);
+        } else if (plan.mode === "golden") {
+          console.log(`[image] run will clone golden disk ${plan.path} (no download/install)`);
+        } else {
+          console.log(`[image] fresh install (${plan.reason || "no reusable image"})`);
+        }
+
+        const runDirs = prepareRunDir({ osId: o.os.id, runId, root: projectRoot() });
+        const mountPaths = {
+          storage: runDirs.storageDir,
+          test: o.testDir,
+          package: o.packageDir,
+          oem: o.oemDir,
+        };
+        const yaml = buildCompose({ ...o, runId, paths: mountPaths });
+        const file = writeFileSync(runDirs.composeFile, yaml);
+        console.log(`Generated: ${file}`);
+        if (opts.debug) {
+          console.log("\n----- docker-compose.yml -----");
+          process.stdout.write(yaml);
+        }
+      }),
+  ),
 );
 
-addCommonOptions(
-  program
-    .command("run")
-    .description("Full pipeline: generate, up, wait, test, capture, cleanup.")
-    .option("--run-id <id>", "Optional run id used in names/paths")
-    .requiredOption("--os <id>", "Operating system id")
-    .option("--screenshot-every <sec>", "Screenshot interval in seconds", (v) => Number(v) * 1000, 30 * 1000)
-    .option("--no-video", "Disable full-session screen recording")
-    .option("--test-timeout <min>", "Max minutes to wait for a test result marker", (v) => Number(v) * 60 * 1000, 20 * 60 * 1000)
-    .option("--wait-timeout <min>", "Max minutes to wait for install readiness", (v) => Number(v) * 60 * 1000, 30 * 60 * 1000)
-    .option("--boot-settle <sec>", "Fallback settle time after the viewer is up", (v) => Number(v) * 1000, 0)
-    .option("--keep", "Keep the container, compose file and storage after the run")
-    .action(async (opts) => {
-      const o = buildOptions(opts);
-      const runId = opts.runId || makeRunId();
-      const result = await run({
-        ...o,
-        runId,
-        testTimeoutMs: opts.testTimeout,
-        camera: { screenshotEveryMs: opts.screenshotEvery, record: opts.video !== false },
-        wait: { timeoutMs: opts.waitTimeout, bootSettleMs: opts.bootSettle },
-        keep: opts.keep,
-        log: logger,
-      });
+addImageOptions(
+  addCommonOptions(
+    program
+      .command("run")
+      .description("Full pipeline: generate, up, wait, test, capture, cleanup.")
+      .option("--run-id <id>", "Optional run id used in names/paths")
+      .requiredOption("--os <id>", "Operating system id")
+      .option("--screenshot-every <sec>", "Screenshot interval in seconds", (v) => Number(v) * 1000, 30 * 1000)
+      .option("--no-video", "Disable full-session screen recording")
+      .option("--test-timeout <min>", "Max minutes to wait for a test result marker", (v) => Number(v) * 60 * 1000, 20 * 60 * 1000)
+      .option("--wait-timeout <min>", "Max minutes to wait for install readiness", (v) => Number(v) * 60 * 1000, 30 * 60 * 1000)
+      .option("--boot-settle <sec>", "Fallback settle time after the viewer is up", (v) => Number(v) * 1000, 0)
+      .option("--keep", "Keep the container, compose file and storage after the run")
+      .action(async (opts) => {
+        const o = buildOptions(opts);
+        const runId = opts.runId || makeRunId();
+        const result = await run({
+          ...o,
+          runId,
+          testTimeoutMs: opts.testTimeout,
+          camera: { screenshotEveryMs: opts.screenshotEvery, record: opts.video !== false },
+          wait: { timeoutMs: opts.waitTimeout, bootSettleMs: opts.bootSettle },
+          keep: opts.keep,
+          workdir: projectRoot(),
+          log: logger,
+        });
 
-      console.log(`\nrunId:      ${result.runId}`);
-      console.log(`success:    ${result.success}`);
-      console.log(`reason:     ${result.reason}`);
-      console.log(`artifacts:  ${result.paths.artifactsDir}`);
-      if (result.capture && result.capture.video) console.log(`video:      ${result.capture.video}`);
-      process.exit(result.success ? 0 : 1);
-    }),
+        console.log(`\nrunId:      ${result.runId}`);
+        console.log(`success:    ${result.success}`);
+        console.log(`reason:     ${result.reason}`);
+        console.log(`image:      ${result.image?.mode || "unknown"}`);
+        console.log(`artifacts:  ${result.paths.artifactsDir}`);
+        if (result.capture && result.capture.video) console.log(`video:      ${result.capture.video}`);
+        process.exit(result.success ? 0 : 1);
+      }),
+  ),
 );
 
 function addBrowserOptions(cmd) {
@@ -278,6 +339,82 @@ addBrowserOptions(
       process.exit(result.success ? 0 : 1);
     }),
 );
+
+// --- reusable image inspection --------------------------------------------
+
+const imagesCmd = program
+  .command("images")
+  .description("List or plan reusable VM images (golden disks / install ISOs).");
+
+imagesCmd
+  .command("list")
+  .description("Scan dirs for golden disks and install ISOs.")
+  .option("--search <dir>", "Dir to scan (repeatable)", collect, [])
+  .option("--depth <n>", "Max scan depth", "3")
+  .option("--json", "Print JSON")
+  .action((opts) => {
+    const roots = [
+      ...String(process.env.EBK_IMAGE_DIRS || "")
+        .split(/[:,]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+      ...(opts.search || []),
+      path.join(projectRoot(), "storage"),
+      path.join(process.cwd(), "storage"),
+      cacheRoot(),
+    ];
+    const found = scanImages({ roots, maxDepth: Number(opts.depth) });
+    if (opts.json) {
+      console.log(JSON.stringify(found, null, 2));
+      return;
+    }
+    if (!found.length) {
+      console.log("No reusable images found. Pass --search <dir> to scan another location.");
+      return;
+    }
+    console.log("REUSABLE IMAGES (golden first)");
+    for (const c of found) console.log(`  ${formatCandidate(c)}`);
+    console.log(`\n${found.length} image(s). Use --image <path>, --iso <file> or --golden <dir> with run/generate.`);
+  });
+
+imagesCmd
+  .command("plan")
+  .description("Show which image a run would reuse (no VM started).")
+  .requiredOption("--os <id>", "Operating system id")
+  .option("--disk <size>", "Disk size, e.g. 64G (default 64G)", "64G")
+  .option("--json", "Print JSON")
+  .option("--image <path>", "Reuse a golden storage dir or an install ISO")
+  .option("--golden <dir>", "Reuse a prepared storage dir (data.img + windows.boot)")
+  .option("--iso <file>", "Reuse an install ISO instead of downloading it")
+  .option("--search <dir>", "Extra dir to scan for reusable images (repeatable)", collect, [])
+  .option("--fresh", "Ignore cached/reusable images")
+  .option("--cache-dir <dir>", "Image cache dir (default ~/.cache/ebk/images)")
+  .action((opts) => {
+    const os = requireOs(opts.os);
+    const plan = resolveImage({
+      os,
+      resources: { disk: opts.disk },
+      options: {
+        image: opts.image,
+        golden: opts.golden,
+        iso: opts.iso,
+        search: opts.search || [],
+        fresh: opts.fresh,
+        cacheDir: opts.cacheDir,
+      },
+      workdir: process.cwd(),
+      projectRoot: projectRoot(),
+      log: logger,
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(plan, null, 2));
+      return;
+    }
+    console.log(`plan: ${plan.mode}`);
+    if (plan.mode === "iso") console.log(`iso:  ${plan.isoPath}`);
+    if (plan.mode === "golden") console.log(`dir:  ${plan.path}`);
+    if (plan.mode === "fresh") console.log(`why:  ${plan.reason || "no reusable image"}`);
+  });
 
 function requireOs(id) {
   if (!id) {

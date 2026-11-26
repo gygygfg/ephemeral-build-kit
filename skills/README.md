@@ -21,6 +21,8 @@
 | name | CLI | purpose |
 |---|---|---|
 | `ebk_list` | `ebk list` | discover supported OS ids |
+| `ebk_images_list` | `ebk images list` | discover reusable golden disks / ISOs |
+| `ebk_images_plan` | `ebk images plan` | show which image a run would reuse |
 | `ebk_probe` | `ebk probe` | check Docker / KVM / TUN readiness |
 | `ebk_generate` | `ebk generate` | emit a docker-compose.yml only |
 | `ebk_run` | `ebk run` | full disposable VM pipeline |
@@ -33,6 +35,10 @@
 
 - `os` is required for `ebk_generate` / `ebk_run`; call `ebk_list` first to pick a
   valid id.
+- **Reuse before download:** call `ebk_images_list` first and pass
+  `image` / `golden` / `iso` to `ebk_generate` / `ebk_run` when a candidate
+  exists. The CLI also auto-reuses `~/.cache/ebk/images`, `EBK_IMAGE_DIRS`,
+  `<workdir>/storage` and `<repo>/storage`; `fresh` forces a clean install.
 - Host ports are resolved before start and auto-shift (后延) to the next free
   port if the requested one is occupied; the resolved mapping is printed.
 - The consuming agent should map the returned CLI-style args (e.g. `--web-port`,

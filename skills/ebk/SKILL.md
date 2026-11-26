@@ -1,6 +1,6 @@
 ---
 name: ebk
-description: CI-style disposable VM testing for Windows/Linux via docker-compose (dockur/windows, qemus/qemu). Use when you need to boot a fresh throwaway OS, run an install/test script inside it, capture screenshots and a screen recording, collect logs, then tear it all down (GitHub-Actions style). Keywords: docker, vm, ci, test, windows, linux, compose, screenshot, ephemeral, browser, selenium.
+description: CI-style disposable VM testing for Windows/Linux via docker-compose (dockur/windows, qemux/qemu). Use when you need to boot a fresh throwaway OS, run an install/test script inside it, capture screenshots and a screen recording, collect logs, then tear it all down (GitHub-Actions style). Keywords: docker, vm, ci, test, windows, linux, compose, screenshot, ephemeral, browser, selenium.
 ---
 
 # ebk — Ephemeral Build Kit
@@ -61,6 +61,12 @@ as `node src/index.js ...`, or after `npm install` as
 # discover a valid --os id first
 node src/index.js list
 
+# FIRST: discover reusable images (golden disks / local ISOs)
+node src/index.js images list --search /srv/ebk --search ./storage
+
+# see what a run would reuse (no VM started)
+node src/index.js images plan --os win10
+
 # verify the environment (docker daemon + /dev/kvm + /dev/net/tun)
 node src/index.js probe
 
@@ -75,11 +81,44 @@ node src/index.js run --os ubuntu --run-id build \
   --screenshot-every 30 --web-port 8066 --keep
 ```
 
+## Image reuse (default: reuse before downloading)
+
+**Never download an image before checking for a local one.** `ebk` reuses:
+
+1. **Golden disk** (prepared storage dir: `data.img` + `windows.boot` for
+   Windows, `<selector>/data.img` for Linux) — cloned sparse/reflink into the
+   run, so the guest boots the installed OS without downloading or installing.
+2. **Install ISO** — mounted at `/custom.iso` (Windows) or `/boot.iso` (Linux).
+3. **Container image** — if present locally, compose runs with `--pull never`;
+   only a missing image is pulled.
+
+Search order: explicit `--golden/--iso/--image` → `~/.cache/ebk/images/<key>`
+→ `$EBK_IMAGE_DIRS` → `--search <dir>` → `<workdir>/storage` →
+`<repo>/storage`.
+
+```bash
+# list candidates (golden first)
+node src/index.js images list --search /srv/ebk --search ./storage
+
+# preferred: pass the exact golden dir or ISO
+node src/index.js run --os win10 --image storage/win10-golden --test-dir ./tests
+node src/index.js run --os win10 --iso /srv/ebk/dshnt-m0/storage/custom.iso --test-dir ./tests
+
+# first full install: persist it once for instant future runs
+node src/index.js run --os win10 --fresh --save-image --test-dir ./tests
+```
+
+Escapes: `--fresh` forces a clean install, `--refresh-images` forces a pull,
+and an explicit `--version-url`/`--boot-url` or Windows
+`--language`/`--username`/`--password` disables automatic reuse.
+
 ## Commands
 
 | Command | Purpose |
 |---|---|
 | `list` | Print supported OS ids and images. |
+| `images list` | Scan dirs for reusable golden disks / install ISOs. |
+| `images plan` | Show which image a run would reuse (no VM started). |
 | `probe` | Verify docker daemon, `/dev/kvm`, `/dev/net/tun`. |
 | `generate` | Emit `compose/<os>-<runId>/docker-compose.yml` only. |
 | `run` | Generate → up → wait → test → capture → collect → cleanup. |
@@ -119,6 +158,14 @@ node src/index.js run --os ubuntu --run-id build \
 | `--username/--password/--language` | Windows credentials / display language. |
 | `--version-url <url>` | Custom Windows ISO/version. |
 | `--boot-url <url>` | Custom Linux image. |
+| `--image <path>` | Reuse a golden storage dir or an ISO (auto-detected layout). |
+| `--golden <dir>` | Reuse a prepared storage dir (`data.img` + `windows.boot`). |
+| `--iso <file>` | Mount an install ISO instead of downloading it. |
+| `--search <dir>` | Extra dir to scan for images (repeatable). |
+| `--fresh` | Ignore cached/reusable images. |
+| `--save-image` | Save the run's disk as a reusable golden image. |
+| `--cache-dir <dir>` | Image cache dir (default `~/.cache/ebk/images`). |
+| `--refresh-images` | Force pulling the container image. |
 | `--debug` | Enable DEBUG/TRACE in the guest. |
 | `run` extras | `--screenshot-every`, `--no-video`, `--test-timeout`, `--wait-timeout`, `--boot-settle`, `--keep`. |
 
@@ -165,9 +212,9 @@ bootstrap an image not in the catalog.
 
 `ebk.skills.json` in this directory exposes the same CLI as structured
 tool-calling (function-calling) `name` / `description` / `parameters` (JSON
-Schema) definitions covering `list`, `probe`, `generate`, `run` and the
-`browser` subcommands. Map its args to the `ebk` process; use the `--help`
-output for unknown options.
+Schema) definitions covering `list`, `probe`, `images list/plan`, `generate`,
+`run` and the `browser` subcommands. Map its args to the `ebk` process; use the
+`--help` output for unknown options.
 
 ## Notes
 

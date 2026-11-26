@@ -1,6 +1,6 @@
 // OS catalog mapping a friendly id to the container image and the
 // environment variable that selects the version (Windows: VERSION,
-// Linux: BOOT). Mirrors the upstream dockur/windows and qemus/qemu tables.
+// Linux: BOOT). Mirrors the upstream dockur/windows and qemux/qemu tables.
 
 export const WINDOWS_IMAGE = "dockurr/windows";
 export const LINUX_IMAGE = "qemux/qemu";

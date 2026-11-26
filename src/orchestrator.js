@@ -2,11 +2,24 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { buildCompose } from "./compose.js";
-import { prepareRunDir, projectRoot, writeFileSync, cleanupRun } from "./store.js";
+import {
+  prepareRunDir,
+  projectRoot,
+  writeFileSync,
+  stopRun,
+  removeRunDirs,
+  cleanupRun,
+} from "./store.js";
 import { waitForReady, sleep } from "./wait.js";
 import { captureSession } from "./capture.js";
 import { execa } from "./exec.js";
 import { resolvePorts, describeShifts, formatPortMap } from "./ports.js";
+import {
+  resolveImage,
+  materializeGolden,
+  saveGolden,
+  dockerImagePresent,
+} from "./images.js";
 
 export function makeRunId() {
   return crypto.randomBytes(4).toString("hex");
@@ -32,6 +45,8 @@ export async function run(opts) {
     camera = {},
     wait = {},
     keep = false,
+    image: imageOptions = {},
+    workdir = process.cwd(),
     log,
   } = opts;
 
@@ -49,6 +64,44 @@ export async function run(opts) {
   log.info(`[run] ports: ${formatPortMap(resolvedPorts)}`);
 
   const paths = prepareRunDir({ osId: os.id, runId, root: projectRoot() });
+
+  // ---- Resolve and seed a reusable image before generating compose ----
+  let imagePlan;
+  try {
+    imagePlan = resolveImage({
+      os,
+      resources,
+      options: {
+        ...imageOptions,
+        customUrl: extra.versionUrl || extra.bootUrl,
+        customInstall: Boolean(extra.language || extra.username || extra.password),
+      },
+      workdir,
+      projectRoot: projectRoot(),
+      log,
+    });
+
+    if (imagePlan.mode === "golden") {
+      log.info(`[image] plan: golden ${imagePlan.path}`);
+      await materializeGolden({ plan: imagePlan, storageDir: paths.storageDir, os, log });
+    } else if (imagePlan.mode === "iso") {
+      extra.iso = imagePlan.isoPath;
+      log.info(`[image] plan: reuse ISO ${imagePlan.isoPath} (no download)`);
+    } else {
+      log.info(`[image] plan: fresh install (${imagePlan.reason || "no reusable image"})`);
+      if (!imagePlan.reason || imagePlan.reason === "no cached image") {
+        log.warn(
+          "[image] no local image selected; the guest may download/install. " +
+            "Run `ebk images list --search <dir>` or pass --image/--iso/--golden to reuse one.",
+        );
+      }
+    }
+  } catch (e) {
+    log.error(`[image] ${e.message}`);
+    removeRunDirs({ runDir: paths.runDir, storageDir: paths.storageDir });
+    throw e;
+  }
+
   const composeFile = writeFileSync(
     paths.composeFile,
     buildCompose({
@@ -69,9 +122,18 @@ export async function run(opts) {
   log.info(`[run] os=${os.id} runId=${runId}`);
   log.info(`[run] compose=${composeFile}`);
 
+  // Reuse the local container image when present; only contact a registry when
+  // it is actually missing (or --refresh-images was requested).
+  const imageRef = extra.image || os.image;
+  const imageLocal = await dockerImagePresent(imageRef);
+  const pullPolicy = imageOptions.refreshImages ? "always" : imageLocal ? "never" : "missing";
+  log.info(
+    `[image] container ${imageRef}: ${imageLocal ? "reusing local" : "not found locally"} (--pull ${pullPolicy})`,
+  );
+
   let upError;
   try {
-    const up = await execa("docker", ["compose", "-f", composeFile, "up", "-d", "--pull", "missing"], {
+    const up = await execa("docker", ["compose", "-f", composeFile, "up", "-d", "--pull", pullPolicy], {
       cwd: paths.runDir,
     });
     process.stdout.write(up.stdout || "");
@@ -148,10 +210,34 @@ export async function run(opts) {
   });
 
   // ---- Cleanup (GitHub-Actions style teardown) ----
-  log.info(`[run] cleaning up (keep=${keep})`);
-  await cleanupRun({ runDir: paths.runDir, composeFile, storageDir: paths.storageDir, keep });
+  log.info(`[run] stopping container (keep=${keep})`);
+  await stopRun({ runDir: paths.runDir, composeFile });
 
-  return { runId, success: result.success, reason: result.reason, capture, paths };
+  if (imageOptions.saveImage) {
+    if (imagePlan.mode === "golden") {
+      log.info("[image] --save-image skipped: this run already reused a golden image.");
+    } else {
+      if (!result.success) log.warn("[image] saving the image even though the test did not pass.");
+      try {
+        const saved = await saveGolden({
+          os,
+          resources,
+          storageDir: paths.storageDir,
+          cacheDir: imageOptions.cacheDir,
+          log,
+        });
+        log.info(`[image] next run can reuse ${saved}`);
+      } catch (e) {
+        log.warn(`[image] could not save golden image: ${e.message}`);
+      }
+    }
+  }
+
+  if (!keep) {
+    removeRunDirs({ runDir: paths.runDir, storageDir: paths.storageDir });
+  }
+
+  return { runId, success: result.success, reason: result.reason, capture, paths, image: imagePlan };
 }
 
 /**

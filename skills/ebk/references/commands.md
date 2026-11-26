@@ -21,6 +21,18 @@ node src/index.js probe
 Verify Docker daemon, `/dev/kvm` and `/dev/net/tun`. Exits non-zero if any
 check fails. Run before starting a VM.
 
+## `images list` / `images plan`
+
+```bash
+node src/index.js images list --search /srv/ebk --search ./storage
+node src/index.js images plan --os win10 [--disk 64G] [--image <path>] [--json]
+```
+
+`images list` scans for reusable **golden disks** (prepared storage dirs) and
+**install ISOs**, golden first. `images plan` shows which image a run would
+reuse without starting a VM. Run `images list` before `run`/`generate`; prefer
+passing an exact `--image`/`--golden`/`--iso` when several candidates exist.
+
 ## `generate`
 
 ```bash
@@ -49,6 +61,14 @@ Common options:
 | `--username / --password / --language` | Windows |
 | `--version-url <url>` | Windows ISO |
 | `--boot-url <url>` | Linux image |
+| `--image <path>` | reuse a golden dir or ISO |
+| `--golden <dir>` | reuse a prepared storage dir |
+| `--iso <file>` | reuse an install ISO (no download) |
+| `--search <dir>` | extra image scan dir (repeatable) |
+| `--fresh` | ignore cached/reusable images |
+| `--save-image` | save the disk as a golden image |
+| `--cache-dir <dir>` | `~/.cache/ebk/images` |
+| `--refresh-images` | force pulling the container image |
 | `--debug` | off |
 
 ## `run`

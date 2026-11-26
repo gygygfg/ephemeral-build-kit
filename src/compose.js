@@ -57,7 +57,7 @@ export function buildService(opts) {
   }
 
   // Port mappings. dockur/windows serves its web UI inside the container on
-  // 8006, RDP on 3389; qemus/qemu serves web on 8006 and SSH on 22. Both
+  // 8006, RDP on 3389; qemux/qemu serves web on 8006 and SSH on 22. Both
   // families also run a native VNC server on 5900 (VNC_PORT). Format is
   // HOST:CONTAINER, so we publish the container port to the chosen host port.
   svc.ports = [];
@@ -74,6 +74,11 @@ export function buildService(opts) {
   if (paths.test) volumeList.push(`${paths.test}:/shared`);
   if (paths.package) volumeList.push(`${paths.package}:${isWindows ? "/oem" : "/package"}`);
   if (paths.oem) volumeList.push(`${paths.oem}:/oem`);
+  // Reuse a local install ISO instead of downloading it: both dockur/windows
+  // and qemux/qemu detect a root-level custom/boot image and keep it in place.
+  if (extra.iso) {
+    volumeList.push(`${extra.iso}:${isWindows ? "/custom.iso" : "/boot.iso"}`);
+  }
   if (volumeList.length) svc.volumes = volumeList;
 
   return svc;

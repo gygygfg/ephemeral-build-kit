@@ -49,26 +49,36 @@ export function writeFileSync(file, content) {
 }
 
 /**
- * Tear down everything the run created: container + compose + storage.
- * Optionally keep when `opts.keep` set (container removal happens via
- * `docker compose down` which also removes the container).
+ * Stop the run's container(s) without deleting its storage dir. Useful when a
+ * successful run should be promoted to a reusable golden image first.
  */
-export async function cleanupRun({ runDir, composeFile, storageDir, keep = false }) {
-  if (runDir && fs.existsSync(composeFile)) {
-    const { stdout, stderr } = await execa("docker", ["compose", "-f", composeFile, "down", "-v", "--remove-orphans"], {
-      cwd: runDir,
-    });
-    process.stdout.write(stdout || "");
-    process.stderr.write(stderr || "");
-  }
+export async function stopRun({ runDir, composeFile }) {
+  if (!(runDir && composeFile && fs.existsSync(composeFile))) return;
+  const { stdout, stderr } = await execa("docker", ["compose", "-f", composeFile, "down", "-v", "--remove-orphans"], {
+    cwd: runDir,
+  });
+  process.stdout.write(stdout || "");
+  process.stderr.write(stderr || "");
+}
 
-  if (keep) return;
-
+/** Remove the run's compose and storage directories. */
+export function removeRunDirs({ runDir, storageDir }) {
   for (const dir of [runDir, storageDir]) {
     if (dir && fs.existsSync(dir)) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
+}
+
+/**
+ * Tear down everything the run created: container + compose + storage.
+ * Optionally keep when `opts.keep` set (container removal happens via
+ * `docker compose down` which also removes the container).
+ */
+export async function cleanupRun({ runDir, composeFile, storageDir, keep = false }) {
+  await stopRun({ runDir, composeFile });
+  if (keep) return;
+  removeRunDirs({ runDir, storageDir });
 }
 
 export function removeArtifactsDir(dir) {

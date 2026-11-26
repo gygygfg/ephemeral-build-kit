@@ -1,7 +1,7 @@
 {
   "name": "ephemeral-build-kit",
   "version": "0.1.0",
-  "description": "CI-style ephemeral VM testing on Windows/Linux via docker-compose (dockur/windows, qemus/qemu) with Playwright screen capture and GitHub-Actions style auto-cleanup.",
+  "description": "CI-style ephemeral VM testing on Windows/Linux via docker-compose (dockurr/windows, qemux/qemu) with Playwright screen capture and GitHub-Actions style auto-cleanup.",
   "type": "module",
   "bin": {
     "ebk": "./src/index.js"
